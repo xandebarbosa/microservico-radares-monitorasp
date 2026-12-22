@@ -7,7 +7,7 @@ services:
   # ═══════════════════════════════════════════════
   #  MICROSSERVIÇO — Radar MonitoraSP (Quarkus)
   # ═══════════════════════════════════════════════
-  quarkus-radar-rondon:
+  quarkus-radar-monitorasp:
     container_name: quarkus-radares-monitorasp
     build:
       context: .

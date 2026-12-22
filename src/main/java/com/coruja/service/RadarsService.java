@@ -12,6 +12,7 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.Sorts;
+import io.quarkus.scheduler.Scheduled;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -29,6 +30,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -57,23 +59,34 @@ public class RadarsService {
     private static final Pattern LOCAL_PATTERN = Pattern.compile("(?i)Rodovia:\\s*(.*?)\\s*KM:\\s*([0-9]+(?:[.,][0-9]+)?)");
 
     // ─── Cache em memória ───────────────────────────────────────────────────
-    private volatile List<RodoviaDTO> cachedRodoviasDTOs = null;
-    private volatile Map<Long, String> cachedRodoviaIdToName = null;
-    private volatile Map<String, List<String>> cachedKmsPorRodovia   = null;
-    private volatile Instant rodoviasCacheTime = Instant.EPOCH;
+    // As três estruturas (rodovias, id→nome, rodovia→kms) são publicadas
+    // JUNTAS em um único snapshot imutável, atribuído a UMA referência
+    // volatile. Isso elimina o risco de uma leitura concorrente enxergar
+    // um "meio-cache", com uma estrutura de uma execução de atualizarCache()
+    // e outra estrutura de outra execução.
+    private volatile CacheRodovias cache = null;
 
-    private final ConcurrentHashMap<String, List<String>> cachedKms =
-            new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, java.time.Instant> kmsCacheTime =
-            new ConcurrentHashMap<>();
+    // Impede que duas threads reconstruam o cache ao mesmo tempo
+    // (ex.: chamada manual via /actuator + job agendado coincidindo).
+    private final ReentrantLock cacheLock = new ReentrantLock();
 
-    // TTL de 1 hora — locais de radar mudam raramente
-    private static final long CACHE_TTL_SEGUNDOS = 3600L;
+    /**
+     * Snapshot imutável do cache de rodovias/kms.
+     */
+    private record CacheRodovias(
+            List<RodoviaDTO> rodoviasDTOs,
+            Map<Long, String> rodoviaIdToName,
+            Map<String, List<String>> kmsPorRodovia,
+            Instant geradoEm
+    ) {}
 
-    // Janela de dias para usar o índice por DATA
-    // 7 dias garante cobertura de todos os locais ativos
-    // sem varrer os 170M documentos inteiros
-    private static final int JANELA_DIAS_LOCAL = 7;
+    // Janela de dias usada na aggregation para descobrir os LOCALs
+    // distintos (ativa o índice por DATA em vez de varrer a coleção
+    // inteira). Como o cache agora é atualizado só 1x/mês (job agendado),
+    // a janela é generosa (45 dias) para capturar também rodovias/kms de
+    // baixo tráfego que não apareceriam em uma janela curta de 7 dias.
+    @ConfigProperty(name = "radares.cache.janela-dias", defaultValue = "45")
+    int janelaDiasLocal;
 
     @Inject
     RadarsRepository radarsRepository;
@@ -104,18 +117,46 @@ public class RadarsService {
         carregarCoordenadasJson();
     }
 
+    /**
+     * Pré-aquece o cache UMA vez no startup, em background, para que o
+     * primeiro usuário do dia não pague o custo da aggregation.
+     * A partir daí, quem mantém o cache atualizado é o job mensal
+     * {@link #atualizarCacheAgendado()} — não há mais rebuild "on demand"
+     * dentro de uma requisição de usuário.
+     */
     public void preAquecerCache() {
         new Thread(() -> {
             try {
                 // Aguarda serviço estar totalmente disponível
                 Thread.sleep(15_000);
                 LOG.info("🔥 Pré-aquecendo cache de rodovias (background)...");
-                listarRodovias();
+                atualizarCache();
                 LOG.info("✅ Cache pré-aquecido com sucesso.");
             } catch (Exception e) {
                 LOG.warnf("⚠️ Falha no pré-aquecimento: %s", e.getMessage());
             }
         }, "cache-warmup-monitorasp").start();
+    }
+
+    /**
+     * Job agendado: recalcula o cache de rodovias/kms UMA VEZ POR MÊS
+     * (todo dia 1, às 03h). Os valores de rodovia/km praticamente não
+     * mudam de um dia para o outro, então não faz sentido reconstruir
+     * o cache a cada TTL de 1h nem bloquear a requisição de um usuário
+     * para isso — o refresh acontece em background, fora do horário de
+     * pico, e o cache antigo continua servindo normalmente até o novo
+     * ficar pronto (troca atômica no final de atualizarCache()).
+     *
+     * cron: seg min hora diaDoMes mes diaDaSemana
+     */
+    @Scheduled(cron = "0 0 3 1 * ?")
+    void atualizarCacheAgendado() {
+        LOG.info("🗓️ Job mensal: atualizando cache de rodovias/kms...");
+        try {
+            atualizarCache();
+        } catch (Exception e) {
+            LOG.errorf(e, "❌ Falha ao atualizar cache de rodovias/kms no job mensal: %s", e.getMessage());
+        }
     }
 
     private void carregarCoordenadasJson() {
@@ -149,11 +190,51 @@ public class RadarsService {
      */
     private void atualizarCache() {
 
+        // Evita que duas reconstruções rodem ao mesmo tempo (ex.: startup
+        // warm-up e job agendado coincidindo, ou dois disparos manuais).
+        // Se já tem alguém atualizando, esta chamada simplesmente desiste —
+        // o cache atual (ou o que está sendo montado) já resolve.
+        if (!cacheLock.tryLock()) {
+            LOG.info("⏭️ Atualização de cache já em andamento em outra thread — ignorando chamada duplicada.");
+            return;
+        }
+
+        try {
+            atualizarCacheInterno();
+        } finally {
+            cacheLock.unlock();
+        }
+    }
+
+    /**
+     * Rede de segurança usada pelos métodos de LEITURA (listarRodoviasDTOs,
+     * getRodoviaById, listarKmsPorRodovia, listarTodasLocalizacoes).
+     * Diferente de atualizarCache(), aqui a thread ESPERA (lock bloqueante)
+     * se outra já estiver construindo o cache pela primeira vez — nunca
+     * devolve lista vazia só porque perdeu a corrida pelo lock. É o que
+     * causava o "Rodovias disponíveis: []" quando duas requisições
+     * chegavam juntas durante o cold start.
+     */
+    private void garantirCacheCarregado() {
+        if (cache != null) return; // já carregado — nada a fazer, sem lock
+
+        cacheLock.lock();
+        try {
+            if (cache == null) { // ainda null depois de conseguir o lock
+                atualizarCacheInterno();
+            }
+        } finally {
+            cacheLock.unlock();
+        }
+    }
+
+    private void atualizarCacheInterno() {
+
         LOG.info("Consultando Locais via aggregation (janela de "
-                + JANELA_DIAS_LOCAL + " dias)...");
+                + janelaDiasLocal + " dias)...");
         long inicio = System.currentTimeMillis();
 
-        List<String> datasRecentes = buildDateRange(JANELA_DIAS_LOCAL);
+        List<String> datasRecentes = buildDateRange(janelaDiasLocal);
 
         List<Bson> pipeline = Arrays.asList(
                 // $match em DATA ativa o índice DATA_1_HORA_1_LOCAL_1_SENTIDO_1
@@ -196,19 +277,20 @@ public class RadarsService {
 
         for (int i = 0; i < nomesOrdenados.size(); i++) {
             long   id     = (long) (i + 1);
-            String nome   = nomesOrdenados.get(i);
-            List<String> kms = new ArrayList<>(kmsPorRodoviaTemp.get(nome));
+            // Nome sempre normalizado em UPPERCASE — mesmo formato usado
+            // em listarTodasLocalizacoes(), evita mismatch de case entre
+            // os endpoints /rodovias, /kms e /all-locations.
+            String nome   = nomesOrdenados.get(i).toUpperCase().trim();
+            List<String> kms = new ArrayList<>(kmsPorRodoviaTemp.get(nomesOrdenados.get(i)));
 
             dtos.add(new RodoviaDTO(id, nome));
             idToName.put(id, nome);
             kmsCache.put(nome.toLowerCase().trim(), kms);
         }
 
-        // Atualiza cache atomicamente
-        this.cachedRodoviasDTOs    = dtos;
-        this.cachedRodoviaIdToName = idToName;
-        this.cachedKmsPorRodovia   = kmsCache;
-        this.rodoviasCacheTime     = java.time.Instant.now();
+        // Publica as 3 estruturas JUNTAS, em uma única atribuição —
+        // leitura concorrente nunca vê um cache "misto" de duas execuções.
+        this.cache = new CacheRodovias(dtos, idToName, kmsCache, Instant.now());
 
         // LOGS DE KMS
 //        LOG.info("=== KMs CARREGADOS POR RODOVIA ===");
@@ -226,13 +308,6 @@ public class RadarsService {
                 locaisBrutos.size());
     }
 
-// ─── Verifica se cache está válido ─────────────────────────────────────────
-
-    private boolean cacheValido() {
-        return cachedRodoviasDTOs != null &&
-                java.time.Instant.now().isBefore(
-                        rodoviasCacheTime.plusSeconds(CACHE_TTL_SEGUNDOS));
-    }
 
     // ═══════════════════════════════════════════════════════════════
     //  CONSULTA COM FILTROS DINÂMICOS
@@ -345,17 +420,13 @@ public class RadarsService {
 
         LOG.infof("🔎 Filtro busca por PLACA JSON: %s", filter.toJson());
 
-        long totalcOUNT = radarsRepository.countWithFilter(filter);
-        LOG.infof("🔢 Count resultado - busca por PLACA: %d", totalcOUNT);
-
         long total = radarsRepository.countWithFilter(filter);
+        LOG.infof("🔢 Count resultado - busca por PLACA: %d", total);
 
         if (total == 0) {
             return new RadarPageDTO(new ArrayList<>(),
                     new PageMetadata(page, size, 0, 0));
         }
-
-        LOG.infof("🔢 Total : %d", total);
 
         // Ordena por DATA desc, HORA desc
         List<RadarsDTO> content = radarsRepository
@@ -369,40 +440,6 @@ public class RadarsService {
         int totalPages = size == 0 ? 0 : (int) Math.ceil((double) total / size);
         return new RadarPageDTO(content, new PageMetadata(page, size, total, totalPages));
     }
-
-    /**
-     * Busca os útimos registros no banco e os converte para DTOs.
-     */
-//    public List<RadarsDTO> buscarUltimos(int limite) {
-//
-//        // Tenta nos últimos 3 dias primeiro (janela pequena = rápido)
-//        List<String> datasRecentes = buildDateRange(3);
-//        List<Radars> resultados = radarsRepository.findUltimos(limite, datasRecentes);
-//
-//        // Se não encontrou, expande para 30 dias
-//        if (resultados.isEmpty()) {
-//            LOG.infof("Sem registros nos últimos 3 dias, expandindo para 30 dias...");
-//            datasRecentes = buildDateRange(30);
-//            resultados = radarsRepository.findUltimos(limite, datasRecentes);
-//        }
-//
-//        // Se ainda vazio, expande para 90 dias (dados históricos como 28/02)
-//        if (resultados.isEmpty()) {
-//            LOG.infof("Sem registros nos últimos 30 dias, expandindo para 90 dias...");
-//            datasRecentes = buildDateRange(90);
-//            resultados = radarsRepository.findUltimos(limite, datasRecentes);
-//        }
-//
-//        return resultados.stream()
-//                .map(this::converterParaDTO)
-//                .collect(Collectors.toList());
-//    }
-
-    // 🔹 NOVO: Busca apenas o último (usado no Dashboard do FrontEnd)
-//    public RadarsDTO buscarUltimo() {
-//        List<RadarsDTO> ultimos = buscarUltimos(1);
-//        return ultimos.isEmpty() ? null : ultimos.get(0);
-//    }
 
     public List<RadarsDTO> buscarUltimos(int limite) {
 
@@ -427,21 +464,16 @@ public class RadarsService {
         return new ArrayList<>();
     }
 
-    public RadarsDTO buscarUltimo() {
-        List<RadarsDTO> ultimos = buscarUltimos(1);
-        return ultimos.isEmpty() ? null : ultimos.get(0);
-    }
-
     // ═══════════════════════════════════════════════════════════════
     //  LISTAGEM DE RODOVIAS — usa índice composto via aggregation
     //  com $match em DATA para ativar DATA_1_HORA_1_LOCAL_1_SENTIDO_1
     // ═══════════════════════════════════════════════════════════════
 
     public List<RodoviaDTO> listarRodoviasDTOs() {
-        if (!cacheValido()) {
-            atualizarCache();
-        }
-        return cachedRodoviasDTOs;
+        // Rede de segurança: bloqueia e espera se o cache nunca foi
+        // preenchido (não acontece mais por TTL expirado).
+        garantirCacheCarregado();
+        return cache != null ? cache.rodoviasDTOs() : new ArrayList<>();
     }
 
     public List<String> listarRodovias() {
@@ -450,12 +482,21 @@ public class RadarsService {
                 .collect(Collectors.toList());
     }
 
+    /**
+     * Força a reconstrução do cache de rodovias/kms fora do ciclo mensal
+     * automático — útil, por exemplo, logo após uma carga em lote de
+     * dados novos, quando não se quer esperar o próximo dia 1.
+     * Roda de forma síncrona: quem chamar espera o resultado.
+     */
+    public void forcarAtualizacaoCache() {
+        LOG.info("🔄 Atualização manual do cache de rodovias/kms solicitada.");
+        atualizarCache();
+    }
+
     // Lookup direto no mapa cacheado — O(1), sem recomputação
     public String getRodoviaById(Long id) {
-        if (!cacheValido()) atualizarCache();
-        return cachedRodoviaIdToName != null
-                ? cachedRodoviaIdToName.get(id)
-                : null;
+        garantirCacheCarregado();
+        return cache != null ? cache.rodoviaIdToName().get(id) : null;
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -465,11 +506,11 @@ public class RadarsService {
     public List<String> listarKmsPorRodovia(String rodovia) {
         if (rodovia == null || rodovia.isBlank()) return new ArrayList<>();
 
-        if (!cacheValido()) atualizarCache();
+        garantirCacheCarregado();
 
         String cacheKey = rodovia.toLowerCase().trim();
-        List<String> kms = cachedKmsPorRodovia != null
-                ? cachedKmsPorRodovia.get(cacheKey)
+        List<String> kms = cache != null
+                ? cache.kmsPorRodovia.get(cacheKey)
                 : null;
 
         if (kms == null) {
@@ -498,14 +539,13 @@ public class RadarsService {
     //  RETORNA TODAS AS LOCALIZAÇÕES (RODOVIAS E KMS) DE UMA VEZ
     // ═══════════════════════════════════════════════════════════════
     public List<RadarLocationDTO> listarTodasLocalizacoes() {
-        if (!cacheValido()) {
-            atualizarCache();
-        }
+
+        garantirCacheCarregado();
 
         List<RadarLocationDTO> localizacoesPlanas = new ArrayList<>();
 
-        if (cachedKmsPorRodovia != null) {
-            cachedKmsPorRodovia.forEach((rodovia, listaKms) -> {
+        if (cache != null) {
+            cache.kmsPorRodovia().forEach((rodovia, listaKms) -> {
                 for (String km : listaKms) {
 
                     // Gera as coordenadas fixas baseadas no nome
@@ -570,7 +610,7 @@ public class RadarsService {
      * precisam de janela maior para garantir cobertura.
      */
     private int JANELA_DIAS_PARA_KM(String rodovia) {
-        return JANELA_DIAS_LOCAL; // pode ser customizado por rodovia se necessário
+        return janelaDiasLocal; // pode ser customizado por rodovia se necessário
     }
 
     private RadarsDTO converterParaDTO(Radars r) {

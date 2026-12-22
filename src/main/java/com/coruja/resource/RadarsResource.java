@@ -137,6 +137,20 @@ public class RadarsResource {
         return Response.ok(resultado).build();
     }
 
+    /**
+     * Força a reconstrução do cache de rodovias/kms sem esperar o job
+     * agendado (que roda 1x por mês). Útil após uma carga em lote de
+     * dados novos.
+     */
+    @POST
+    @Path("/rodovias/atualizar-cache")
+    @Operation(summary = "Força a atualização manual do cache de rodovias/kms")
+    @Blocking
+    public Response atualizarCacheRodovias() {
+        radarsService.forcarAtualizacaoCache();
+        return Response.ok(Map.of("status", "ok", "mensagem", "Cache de rodovias/kms atualizado.")).build();
+    }
+
     @GET
     @Path("/rodovias")
     @Operation(summary = "Lista todas as rodovias disponíveis")
@@ -213,20 +227,6 @@ public class RadarsResource {
         }
         return Response.ok(ultimos).build();
     }
-
-//    @GET
-//    @Path("/ultimo")
-//    @Operation(summary = "Busca o radar mais recente (1 registro)")
-//    @Blocking
-//    public Response buscarUltimo() {
-//        RadarsDTO ultimo = radarsService.buscarUltimos();
-//        if (ultimo == null) {
-//            return Response.status(Response.Status.NOT_FOUND)
-//                    .entity("Nenhum registro encontrado no MonitoraSP.")
-//                    .build();
-//        }
-//        return Response.ok(ultimo).build();
-//    }
 
     // ═══════════════════════════════════════════════════════════════
     //  POST /radares/salvar  — ingestão manual
